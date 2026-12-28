@@ -1,4 +1,4 @@
-name: Neo4j Donor Dissect
+name: Neo4j Donor AST Dissect
 on:
   workflow_dispatch:
   push:
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: write
 jobs:
-  dissect:
+  dissect_ast:
     runs-on: ubuntu-latest
     services:
       neo4j:
@@ -17,25 +17,39 @@ jobs:
           - 7687:7687
     steps:
       - uses: actions/checkout@v4
-      - run: pip install -q neo4j
+      - run: |
+          pip install -q neo4j
+          git clone --depth 1 "https://github.com/alexmor-art/cline.git" /tmp/cline
       - run: |
           python3 - << 'INNER'
-          import pathlib, time
+          import pathlib, re, time
           from neo4j import GraphDatabase
           for _ in range(25):
               try:
                   drv = GraphDatabase.driver("bolt://localhost:7687", auth=("neo4j", "donor_pass_2026"))
                   drv.verify_connectivity(); break
               except Exception: time.sleep(2)
-          files = [str(p) for p in pathlib.Path('.').rglob('*') if p.is_file() and '.git' not in str(p)][:80]
+          re_imp = re.compile(r"(?:import\s+.*?\s+from|require\()\s*['\"]([^'\"]+)['\"]")
+          re_sym = re.compile(r"export\s+(?:async\s+)?(?:class|function|interface|const)\s+([A-Za-z0-9_]+)")
+          repos = [("openclaw", pathlib.Path(".")), ("cline", pathlib.Path("/tmp/cline"))]
           with drv.session() as s:
-              for f in files:
-                  s.run("MERGE (m:Module {path:$p, ext:$e})", p=f, e=pathlib.Path(f).suffix)
-              res = s.run("MATCH (m:Module) RETURN m.path AS p, m.ext AS e LIMIT 60").data()
-          lines = [":- encoding(utf8)."] + [f"donor_module('openclaw', '{r['p']}', '{r['e']}')." for r in res]
-          pathlib.Path("donor_openclaw.pl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+              for rname, root in repos:
+                  files = [p for p in root.rglob("*") if p.suffix in (".ts", ".js", ".mjs", ".mts") and ".git" not in str(p)][:120]
+                  for f in files:
+                      rel = str(f.relative_to(root))[:64]
+                      txt = f.read_text(errors="ignore")[:12000]
+                      for imp in set(re_imp.findall(txt)):
+                          s.run("MERGE (a:Mod {repo:$r,p:$p}) MERGE (b:Dep {name:$d}) MERGE (a)-[:IMPORTS]->(b)", r=rname, p=rel, d=imp[:64])
+                      for sym in set(re_sym.findall(txt)):
+                          s.run("MERGE (a:Mod {repo:$r,p:$p}) MERGE (k:Sym {name:$s}) MERGE (a)-[:DEFINES]->(k)", r=rname, p=rel, s=sym[:48])
+              imps = s.run("MATCH (a:Mod)-[:IMPORTS]->(b:Dep) RETURN a.repo AS r, a.p AS p, b.name AS d LIMIT 90").data()
+              syms = s.run("MATCH (a:Mod)-[:DEFINES]->(k:Sym) RETURN a.repo AS r, a.p AS p, k.name AS s LIMIT 90").data()
+          lines = [":- encoding(utf8)."]
+          lines += [f"donor_imports('{x['r']}', '{x['p']}', '{x['d']}')." for x in imps]
+          lines += [f"donor_symbol('{x['r']}', '{x['p']}', '{x['s']}')." for x in syms]
+          pathlib.Path("donor_ast_graph.pl").write_text("\n".join(lines) + "\n", encoding="utf-8")
           INNER
       - run: |
           git config user.name "Neo4j Bot" && git config user.email "bot@https://github.com"
-          git add donor_openclaw.pl && git commit -m "ci: export donor_openclaw.pl" || true
+          git add donor_ast_graph.pl && git commit -m "ci: export donor_ast_graph.pl" || true
           git push
