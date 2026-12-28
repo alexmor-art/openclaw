@@ -1,4 +1,4 @@
-name: Neo4j Donor AST Dissect
+name: Neo4j MOL Core Dissect
 on:
   workflow_dispatch:
   push:
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: write
 jobs:
-  dissect_ast:
+  dissect_mol:
     runs-on: ubuntu-latest
     services:
       neo4j:
@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           pip install -q neo4j
-          git clone --depth 1 "https://github.com/alexmor-art/cline.git" /tmp/cline
+          git clone --depth 1 "https://github.com/alexmor-art/mam_mol.git" /tmp/mol
       - run: |
           python3 - << 'INNER'
           import pathlib, re, time
@@ -29,27 +29,28 @@ jobs:
                   drv = GraphDatabase.driver("bolt://localhost:7687", auth=("neo4j", "donor_pass_2026"))
                   drv.verify_connectivity(); break
               except Exception: time.sleep(2)
-          re_imp = re.compile(r"(?:import\s+.*?\s+from|require\()\s*['\"]([^'\"]+)['\"]")
-          re_sym = re.compile(r"export\s+(?:async\s+)?(?:class|function|interface|const)\s+([A-Za-z0-9_]+)")
-          repos = [("openclaw", pathlib.Path(".")), ("cline", pathlib.Path("/tmp/cline"))]
+          targets = ["atom2", "bloom", "bus", "tree2", "wire"]
+          re_cls = re.compile(r"class\s+(\$mol_[A-Za-z0-9_]+)")
+          re_ref = re.compile(r"(\$mol_[A-Za-z0-9_]+)")
           with drv.session() as s:
-              for rname, root in repos:
-                  files = [p for p in root.rglob("*") if p.suffix in (".ts", ".js", ".mjs", ".mts") and ".git" not in str(p)][:120]
-                  for f in files:
-                      rel = str(f.relative_to(root))[:64]
-                      txt = f.read_text(errors="ignore")[:12000]
-                      for imp in set(re_imp.findall(txt)):
-                          s.run("MERGE (a:Mod {repo:$r,p:$p}) MERGE (b:Dep {name:$d}) MERGE (a)-[:IMPORTS]->(b)", r=rname, p=rel, d=imp[:64])
-                      for sym in set(re_sym.findall(txt)):
-                          s.run("MERGE (a:Mod {repo:$r,p:$p}) MERGE (k:Sym {name:$s}) MERGE (a)-[:DEFINES]->(k)", r=rname, p=rel, s=sym[:48])
-              imps = s.run("MATCH (a:Mod)-[:IMPORTS]->(b:Dep) RETURN a.repo AS r, a.p AS p, b.name AS d LIMIT 90").data()
-              syms = s.run("MATCH (a:Mod)-[:DEFINES]->(k:Sym) RETURN a.repo AS r, a.p AS p, k.name AS s LIMIT 90").data()
+              for pkg in targets:
+                  pdir = pathlib.Path("/tmp/mol") / pkg
+                  if not pdir.exists(): continue
+                  for f in pdir.rglob("*.ts"):
+                      txt = f.read_text(errors="ignore")[:10000]
+                      rel = str(f.relative_to("/tmp/mol"))[:64]
+                      for c in set(re_cls.findall(txt)):
+                          s.run("MERGE (m:MolPkg {pkg:$p,file:$f}) MERGE (k:MolClass {name:$c}) MERGE (m)-[:DEFINES]->(k)", p=pkg, f=rel, c=c)
+                      for r in set(re_ref.findall(txt)):
+                          s.run("MERGE (m:MolPkg {pkg:$p,file:$f}) MERGE (k:MolClass {name:$r}) MERGE (m)-[:USES]->(k)", p=pkg, f=rel, r=r)
+              defs = s.run("MATCH (m:MolPkg)-[:DEFINES]->(k:MolClass) RETURN m.pkg AS p, m.file AS f, k.name AS c LIMIT 80").data()
+              uses = s.run("MATCH (m:MolPkg)-[:USES]->(k:MolClass) RETURN m.pkg AS p, k.name AS r, count(*) AS cnt ORDER BY cnt DESC LIMIT 60").data()
           lines = [":- encoding(utf8)."]
-          lines += [f"donor_imports('{x['r']}', '{x['p']}', '{x['d']}')." for x in imps]
-          lines += [f"donor_symbol('{x['r']}', '{x['p']}', '{x['s']}')." for x in syms]
-          pathlib.Path("donor_ast_graph.pl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          lines += [f"mol_defines('{x['p']}', '{x['f']}', '{x['c']}')." for x in defs]
+          lines += [f"mol_hub('{x['p']}', '{x['r']}', {x['cnt']})." for x in uses]
+          pathlib.Path("donor_mol_core.pl").write_text("\n".join(lines) + "\n", encoding="utf-8")
           INNER
       - run: |
           git config user.name "Neo4j Bot" && git config user.email "bot@https://github.com"
-          git add donor_ast_graph.pl && git commit -m "ci: export donor_ast_graph.pl" || true
+          git add donor_mol_core.pl && git commit -m "ci: export donor_mol_core.pl" || true
           git push
