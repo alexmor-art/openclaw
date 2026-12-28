@@ -1,0 +1,41 @@
+name: Neo4j Donor Dissect
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/neo4j_dissect.yml']
+permissions:
+  contents: write
+jobs:
+  dissect:
+    runs-on: ubuntu-latest
+    services:
+      neo4j:
+        image: neo4j:5-community
+        env:
+          NEO4J_AUTH: neo4j/donor_pass_2026
+        ports:
+          - 7687:7687
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q neo4j
+      - run: |
+          python3 - << 'INNER'
+          import pathlib, time
+          from neo4j import GraphDatabase
+          for _ in range(25):
+              try:
+                  drv = GraphDatabase.driver("bolt://localhost:7687", auth=("neo4j", "donor_pass_2026"))
+                  drv.verify_connectivity(); break
+              except Exception: time.sleep(2)
+          files = [str(p) for p in pathlib.Path('.').rglob('*') if p.is_file() and '.git' not in str(p)][:80]
+          with drv.session() as s:
+              for f in files:
+                  s.run("MERGE (m:Module {path:$p, ext:$e})", p=f, e=pathlib.Path(f).suffix)
+              res = s.run("MATCH (m:Module) RETURN m.path AS p, m.ext AS e LIMIT 60").data()
+          lines = [":- encoding(utf8)."] + [f"donor_module('openclaw', '{r['p']}', '{r['e']}')." for r in res]
+          pathlib.Path("donor_openclaw.pl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          INNER
+      - run: |
+          git config user.name "Neo4j Bot" && git config user.email "bot@https://github.com"
+          git add donor_openclaw.pl && git commit -m "ci: export donor_openclaw.pl" || true
+          git push
